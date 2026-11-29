@@ -10,6 +10,7 @@ import { generateAccessToken, generateRefreshToken, verifyRefreshToken } from '.
 import jwt from 'jsonwebtoken';
 import { logger } from '../config/logger.js';
 import { generateAndStoreOTP, verifyOTPInner } from '../utils/otp.js';
+import notificationProducer from '../kafka/producer/notification.producer.js';
 
 const generateCaptcha = async()=>{
     const captcha = svgCaptcha.create({ size: 6, noise: 3, color: true, background: '#f5f5f5'});
@@ -44,8 +45,10 @@ const sendOTP = async(registerPayload)=>{
     const transientUser = { firstName, lastName, email, mobile, dob, gender, hashedPassword };
 
     const { otp, otpSessionId } = await generateAndStoreOTP(transientUser);
-    logger.info(`The otp for ${email} is ${otp}`)
-    //Notification consumer call
+    logger.info(`The otp for ${email} is ${otp}`);
+
+    await notificationProducer.sendOtpEmail(email, otp, Math.round((config.OTP_TTL || 300) / 60));
+    logger.info(`OTP email queued for : ${email}`);
 
     return {otpSessionId}
 }
@@ -70,8 +73,11 @@ const verifyOtp = async(otp,otpSessionId)=>{
         }
     })
 
-    // safe user send
     const {password: _,...safeValue} = user;
+
+    await notificationProducer.sendWelcomeEmail(meta.email, meta.firstName);
+    logger.info(`Welcome email queued for ${meta.email}`);
+
     return {safeValue};
 }
 
@@ -88,7 +94,7 @@ const login = async(email,password,deviceId,ipAddress)=>{
         throw new UnauthorizedError("Invalid email account configuration or password entry", "INVALID_CREDENTIALS")
     }
 
-    const accessToken = generateAccessToken(existingUser.id);
+    const accessToken = generateAccessToken(existingUser.id, existingUser.role);
     const refreshToken = generateRefreshToken(existingUser.id);
 
     const {jti,exp} = jwt.decode(refreshToken);
@@ -135,7 +141,8 @@ const rotateRefreshToken = async(refreshToken,deviceId,ipAddress)=>{
         throw new ForbiddenError("Token state duplication triggered anomaly protections.", "LOGIN_AGAIN");
     }
 
-    const newAccessToken = generateAccessToken(userId);
+    const userRecord = await prisma.user.findUnique({ where: { id: userId }, select: { role: true } });
+    const newAccessToken = generateAccessToken(userId, userRecord?.role || 'USER');
     const newRefreshToken = generateRefreshToken(userId);
     const { jti: newJti, exp: newExp } = jwt.decode(newRefreshToken);
 
@@ -156,4 +163,20 @@ const verifyGoogleIdToken = async()=>{
 }
 
 
-export default {generateCaptcha,sendOTP,verifyOtp,login,rotateRefreshToken,verifyGoogleIdToken}
+export {
+    generateCaptcha,
+    sendOTP,
+    verifyOtp,
+    login,
+    rotateRefreshToken,
+    verifyGoogleIdToken,
+};
+
+export default {
+    generateCaptcha,
+    sendOTP,
+    verifyOtp,
+    login,
+    rotateRefreshToken,
+    verifyGoogleIdToken,
+};

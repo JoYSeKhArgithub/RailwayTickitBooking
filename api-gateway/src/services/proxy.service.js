@@ -1,7 +1,44 @@
+import http from "http";
+import https from "https";
 import axios from "axios";
 import { logger } from "../config/logger.js";
 import { CircuitBreakerState, config } from "../config/root.js";
 import { GatewayTimeoutError, ServiceUnavailableError } from "../utils/error.js";
+
+const httpAgent = new http.Agent({
+    keepAlive: true,
+    maxSockets: 5000,
+    maxFreeSockets: 1000,
+    timeout: 30000,
+});
+
+const httpsAgent = new https.Agent({
+    keepAlive: true,
+    maxSockets: 5000,
+    maxFreeSockets: 1000,
+    timeout: 30000,
+});
+
+const HOP_BY_HOP_REQ_HEADERS = new Set([
+    'host',
+    'content-length',
+    'connection',
+    'keep-alive',
+    'transfer-encoding',
+    'upgrade',
+    'proxy-connection',
+    'te',
+    'trailer',
+]);
+
+const EXCLUDE_RES_HEADERS = new Set([
+    'connection',
+    'keep-alive',
+    'transfer-encoding',
+    'host',
+    'content-length',
+    'content-encoding',
+]);
 
 export class CircuitBreaker {
     constructor(serviceName, threshold = config.CIRCUIT_BREAKER_THRESHOLD, timeout = config.CIRCUIT_BREAKER_TIMEOUT) {
@@ -9,8 +46,9 @@ export class CircuitBreaker {
         this.failureCount = 0;
         this.threshold = threshold;
         this.timeout = timeout;
-        this.state = CircuitBreakerState.CLOSED; 
+        this.state = CircuitBreakerState.CLOSED;
         this.nextAttempt = Date.now();
+        this.halfOpenProbeInFlight = false;
     }
 
     async execute(request) {
@@ -20,9 +58,13 @@ export class CircuitBreaker {
                     `Service ${this.serviceName} is temporarily unavailable. Circuit breaker is OPEN.`
                 );
             }
-            // Try to close the circuit
             this.state = CircuitBreakerState.HALF_OPEN;
+            this.halfOpenProbeInFlight = true;
             logger.info(`Circuit breaker HALF_OPEN for ${this.serviceName}`);
+        } else if (this.state === CircuitBreakerState.HALF_OPEN && this.halfOpenProbeInFlight) {
+            throw new ServiceUnavailableError(
+                `Service ${this.serviceName} is recovering. Probe request in flight.`
+            );
         }
 
         try {
@@ -30,13 +72,19 @@ export class CircuitBreaker {
             this.onSuccess();
             return response;
         } catch (err) {
-            this.onFailure();
+            const isClientCanceled = err.code === 'ERR_CANCELED' || err.name === 'CanceledError' || axios.isCancel(err);
+            if (!isClientCanceled) {
+                this.onFailure();
+            } else if (this.state === CircuitBreakerState.HALF_OPEN) {
+                this.halfOpenProbeInFlight = false;
+            }
             throw err;
         }
     }
 
     onSuccess() {
         this.failureCount = 0;
+        this.halfOpenProbeInFlight = false;
         if (this.state === CircuitBreakerState.HALF_OPEN) {
             this.state = CircuitBreakerState.CLOSED;
             logger.info(`Circuit breaker CLOSED for ${this.serviceName}`);
@@ -44,8 +92,9 @@ export class CircuitBreaker {
     }
 
     onFailure() {
+        this.halfOpenProbeInFlight = false;
         this.failureCount++;
-        if (this.failureCount >= this.threshold) {
+        if (this.state === CircuitBreakerState.HALF_OPEN || this.failureCount >= this.threshold) {
             this.state = CircuitBreakerState.OPEN;
             this.nextAttempt = Date.now() + this.timeout;
             logger.error(
@@ -64,54 +113,63 @@ export class CircuitBreaker {
     }
 }
 
-// Circuit breakers for each service
 export const circuitBreakers = {
     userService: new CircuitBreaker('user-service'),
+    adminService: new CircuitBreaker('admin-service'),
+    searchService: new CircuitBreaker('search-service'),
+    inventoryService: new CircuitBreaker('inventory-service'),
+    bookingService: new CircuitBreaker('booking-service'),
+    paymentService: new CircuitBreaker('payment-service'),
 };
 
 
-/**
- * Forward request to downstream service
- */
-export async function forwardRequest(serviceUrl, path, method, data, headers, circuitBreaker) {
+
+export async function forwardRequest(serviceUrl, path, method, data, headers, circuitBreaker, rawBody = null, signal = null) {
     const url = `${serviceUrl}${path}`;
-    logger.info(url);
-    // http://localhost:4001/auth/login
+    logger.debug(`Proxying to: ${method} ${url}`);
+
+    const forwardedHeaders = {};
+    for (const [key, value] of Object.entries(headers || {})) {
+        if (!HOP_BY_HOP_REQ_HEADERS.has(key.toLowerCase()) && value !== undefined) {
+            forwardedHeaders[key] = value;
+        }
+    }
+    forwardedHeaders['x-internal-service-key'] = config.INTERNAL_SERVICE_KEY;
+
     const requestConfig = {
         method,
         url,
         timeout: config.SERVICE_TIMEOUT_MS,
-        headers: {
-            ...headers,
-            // Remove host header to avoid conflicts
-            host: undefined,
-            // Remove content-length to let axios recalculate
-            'content-length': undefined,
-        },
-        // Important: Don't validate status, let service response through
+        headers: forwardedHeaders,
+        httpAgent,
+        httpsAgent,
         validateStatus: () => true,
-        // Set max redirects
         maxRedirects: 5,
     };
 
-    // Add data based on method
-    if (method !== 'GET' && method !== 'DELETE' && data) {
-        requestConfig.data = data;
+    if (signal) {
+        requestConfig.signal = signal;
     }
 
-    // For GET and DELETE, add params if data exists
-    if ((method === 'GET' || method === 'DELETE') && data) {
-        requestConfig.params = data;
+    if (method !== 'GET' && method !== 'DELETE') {
+        if (rawBody && Buffer.isBuffer(rawBody)) {
+            requestConfig.data = rawBody;
+        } else if (data !== undefined) {
+            requestConfig.data = data;
+        }
     }
-
-    logger.debug(`Forwarding ${method} ${url}`, {
-        headers: requestConfig.headers,
-        hasData: !!data,
-        timeout: config.SERVICE_TIMEOUT_MS,
-    });
 
     try {
-        const response = await circuitBreaker.execute(() => axios(requestConfig));
+        const response = await circuitBreaker.execute(async () => {
+            const res = await axios(requestConfig);
+            if (res.status >= 500) {
+                const err = new Error(`Upstream ${serviceUrl} returned HTTP ${res.status}`);
+                err.isUpstream5xx = true;
+                err.response = res;
+                throw err;
+            }
+            return res;
+        });
 
         logger.debug(`Response from ${url}:`, {
             status: response.status,
@@ -124,6 +182,24 @@ export async function forwardRequest(serviceUrl, path, method, data, headers, ci
             headers: response.headers,
         };
     } catch (err) {
+        if (err.isUpstream5xx && err.response) {
+            logger.error(`Upstream 5xx from ${serviceUrl}:`, {
+                status: err.response.status,
+                url,
+                method,
+            });
+            return {
+                status: err.response.status,
+                data: err.response.data,
+                headers: err.response.headers,
+            };
+        }
+
+        if (err.code === 'ERR_CANCELED' || err.name === 'CanceledError' || axios.isCancel(err)) {
+            logger.debug(`Client aborted request to ${url}`);
+            return null;
+        }
+
         logger.error(`Error forwarding to ${serviceUrl}:`, {
             message: err.message,
             code: err.code,
@@ -140,29 +216,16 @@ export async function forwardRequest(serviceUrl, path, method, data, headers, ci
             throw new ServiceUnavailableError(`Cannot connect to ${serviceUrl}. Service may be down.`);
         }
 
-        if (err.response) {
-            logger.error(`Service error from ${serviceUrl}:`, {
-                status: err.response.status,
-                data: err.response.data,
-            });
-
-            return {
-                status: err.response.status,
-                data: err.response.data,
-                headers: err.response.headers,
-            };
+        if (err instanceof ServiceUnavailableError) {
+            throw err;
         }
 
-        // Network error or service down--You would have seen this in video
         logger.error(`Network error while calling ${serviceUrl}:`, err.message);
         throw new ServiceUnavailableError(`Service temporarily unavailable: ${err.message}`);
     }
 }
 
-/**
- * Proxy middleware factory
- */
-export function createProxy(serviceName, serviceUrl) {
+export function createProxy(serviceName, serviceUrl, options = { stripPrefix: true }) {
     const circuitBreaker = circuitBreakers[serviceName];
 
     if (!circuitBreaker) {
@@ -170,46 +233,76 @@ export function createProxy(serviceName, serviceUrl) {
     }
 
     return async (req, res, next) => {
+        const controller = new AbortController();
+        const onClose = () => {
+            if (!res.writableEnded) {
+                controller.abort();
+            }
+        };
+        req.on('close', onClose);
+
         try {
-            // Extract path (remove /api prefix only)
-            // Gateway: /api/users/auth/login -> Service: /auth/login
-            // Gateway: /api/users/user/profile -> Service: /user/profile
-            logger.info(req.path);
-            const pathParts = req.path.split('/').filter(Boolean);
-            logger.info(pathParts);
-            // Remove 'users' (first part), keep the rest
-            // ['users', 'auth', 'login'] -> ['auth', 'login'] -> '/auth/login'
-            const servicePath = '/' + pathParts.slice(1).join('/');
-            logger.info(servicePath);
+            let servicePath;
+            if (options.stripPrefix) {
+                const baseSegments = req.baseUrl ? req.baseUrl.split('/').filter(Boolean).length : 0;
+                if (baseSegments > 1) {
+                    servicePath = req.path;
+                } else {
+                    const pathParts = req.path.split('/').filter(Boolean);
+                    servicePath = '/' + pathParts.slice(1).join('/');
+                }
+            } else {
+                servicePath = req.path;
+            }
+
+            if (!servicePath.startsWith('/')) {
+                servicePath = '/' + servicePath;
+            }
+
+            const queryString = req.url.includes('?') ? req.url.substring(req.url.indexOf('?')) : '';
+            const fullTargetUrlPath = servicePath + queryString;
 
             const result = await forwardRequest(
                 serviceUrl,
-                servicePath + (req.url.includes('?') ? req.url.substring(req.url.indexOf('?')) : ''),
+                fullTargetUrlPath,
                 req.method,
                 req.body,
                 req.headers,
-                circuitBreaker
+                circuitBreaker,
+                req.rawBody,
+                controller.signal
             );
 
-            // Forward response headers (except some)
-            const excludeHeaders = ['connection', 'keep-alive', 'transfer-encoding', 'host'];
-            Object.keys(result.headers).forEach((key) => {
-                if (!excludeHeaders.includes(key.toLowerCase())) {
+            if (!result || res.writableEnded) {
+                return;
+            }
+
+            Object.keys(result.headers || {}).forEach((key) => {
+                if (!EXCLUDE_RES_HEADERS.has(key.toLowerCase())) {
                     res.setHeader(key, result.headers[key]);
                 }
             });
 
-            // Send response
-            res.status(result.status).json(result.data);
+            if (result.status === 204 || result.status === 304) {
+                return res.status(result.status).end();
+            }
+
+            if (Buffer.isBuffer(result.data) || typeof result.data === 'string') {
+                return res.status(result.status).send(result.data);
+            }
+
+            return res.status(result.status).json(result.data);
         } catch (err) {
-            next(err);
+            if (!res.headersSent) {
+                next(err);
+            }
+        } finally {
+            req.off('close', onClose);
         }
     };
 }
 
-/**
- * Health check endpoint for circuit breakers
- */
+
 export function getCircuitBreakerStatus() {
     return Object.values(circuitBreakers).map((cb) => cb.getState());
 }

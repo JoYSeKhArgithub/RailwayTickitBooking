@@ -7,7 +7,7 @@ export const reqLogger = (req,res,next)=>{
     res.on('finish',()=>{
         const duration = Date.now()-start;
         logger.info(
-            `[${req.method}] ${req.originalUrl} - status: ${req.statusCode} - ${duration} ms `
+            `[${req.method}] ${req.originalUrl} - status: ${res.statusCode} - ${duration} ms `
         )
     });
     next();

@@ -5,6 +5,9 @@ export const RedisKey = {
     queueKey: (name)=>`queue:${name}`,
     memberKey: (name,id)=>`queue:${name}:member:${id}`,
     queueToken: (name,userId)=> `queue:${name}:token:${userId}`,
-    queueBookingUserId: (userId)=>`queue:booking:${userId}`,
+    queueAlive: (name,userId)=> `queue:${name}:alive:${userId}`,
+    queueLock: (name)=> `queue:${name}:admission:lock`,
+    queueUsedToken: (jti)=> `queue:token:used:${jti}`,
+    queueBookingUserId: (userId)=>`queue:booking:token:${userId}`,
     queueBooking: ()=> `queue:booking`
 }

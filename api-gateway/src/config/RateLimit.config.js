@@ -3,15 +3,23 @@ const TATKAL_WINDOWS = [
     {startHour: 11,startMinute: 0,durationMinutes: 5},
 ]
 
+const istFormatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+});
+
 export const getActiveMode = (now = new Date())=>{
-    const h = now.getHour();
-    const m = now.getMinutes();
-    const currentMinutes = h*60 + m;
+    const parts = istFormatter.formatToParts(now);
+    const h = Number(parts.find((p) => p.type === 'hour')?.value ?? 0) % 24;
+    const m = Number(parts.find((p) => p.type === 'minute')?.value ?? 0);
+    const currentMinutes = h * 60 + m;
 
     for(const w of TATKAL_WINDOWS){
-        const start = w.startHour *60 + w.startMinute;
+        const start = w.startHour * 60 + w.startMinute;
         const end = start + w.durationMinutes;
-        if (currentMinutes >= start && currentMinutes <= end) return 'tatkal'
+        if (currentMinutes >= start && currentMinutes < end) return 'tatkal';
     }
     return 'normal';
 }
@@ -26,6 +34,8 @@ export const tiers = {
         tatkal: { capacity: 6, refillPerSec: 0.1 }
     },
     endpoint: {
+        captcha: { capacity: 60, refillPerSec: 1 },
+        signup: { capacity: 5, refillPerSec: 5 / 3600 },
         otpSend: { capacity: 5, refillPerSec: 5 / 3600 },             
         otpVerify: { capacity: 10, refillPerSec: 10 / 3600 },         
         login: { capacity: 100, refillPerSec: 100 / 900 },            
