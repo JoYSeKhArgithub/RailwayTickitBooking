@@ -3,15 +3,23 @@ const TATKAL_WINDOWS = [
     {startHour: 11,startMinute: 0,durationMinutes: 5},
 ]
 
+const istFormatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+});
+
 export const getActiveMode = (now = new Date())=>{
-    const h = now.getHours();
-    const m = now.getMinutes();
-    const currentMinutes = h*60 + m;
+    const parts = istFormatter.formatToParts(now);
+    const h = Number(parts.find((p) => p.type === 'hour')?.value ?? 0) % 24;
+    const m = Number(parts.find((p) => p.type === 'minute')?.value ?? 0);
+    const currentMinutes = h * 60 + m;
 
     for(const w of TATKAL_WINDOWS){
-        const start = w.startHour *60 + w.startMinute;
+        const start = w.startHour * 60 + w.startMinute;
         const end = start + w.durationMinutes;
-        if (currentMinutes >= start && currentMinutes <= end) return 'tatkal'
+        if (currentMinutes >= start && currentMinutes < end) return 'tatkal';
     }
     return 'normal';
 }

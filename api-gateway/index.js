@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import { config } from './src/config/root.js';
 import { logger } from './src/config/logger.js';
@@ -10,8 +11,8 @@ import { notFound } from './src/middlewares/not_found.middleware.js';
 import { errorStash } from './src/middlewares/error.middleware.js';
 import router from './src/routers/route.js';
 import { startAdmissionWorker } from './src/middlewares/waitingRoom.middleware.js';
-
 const app = express();
+app.set('trust proxy', 1);
 
 app.use(corsMiddleware);
 app.use(helmet({
